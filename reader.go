@@ -20,7 +20,6 @@ type dataReader struct {
 	kind readerKind
 	flt  Filter
 	attr Attr
-	agg  Acc
 	id   int64
 	own  exprNode
 	deps []ChangeKey
@@ -38,13 +37,12 @@ func newStateReader(src Source, flt Filter, attr Attr, agg Acc) dataReader {
 	if agg.needsAttr() {
 		keys = append(keys, WildcardKey(src, attr))
 	}
-	q := Query{Source: src, Filter: flt, Agg: agg, Attr: attr, Index: flt.exactIndex()}
+	q := Query{Source: src, Filter: flt, Agg: agg, Attr: attr, index: flt.exactIndex()}
 	fp := fmt.Sprintf("%d|%s|%d|%d", src, flt.text(), agg, attr)
 	return dataReader{
 		kind: readerState,
 		flt:  flt,
 		attr: attr,
-		agg:  agg,
 		deps: dedupeKeys(keys),
 		fp:   fp,
 		q:    q,
@@ -94,15 +92,19 @@ func allow[InstanceKey comparable](r dataReader, ctx *evalContext[InstanceKey]) 
 
 // aggregateEvent 逐条记录过滤后聚合，绝不跨记录组合过滤属性。
 func aggregateEvent(records []eventRecord, flt Filter, agg Acc, attr Attr) (int64, bool) {
+	// 事件计次只关心“是否存在匹配记录”，找到一条即可返回。
+	if agg == AccCount {
+		for _, rec := range records {
+			if flt.Match(rec.get) {
+				return 1, true
+			}
+		}
+		return 0, false
+	}
 	var sum, cnt, best int64
 	var has bool
 	for _, rec := range records {
 		if !flt.Match(rec.get) {
-			continue
-		}
-		if agg == AccCount {
-			cnt++
-			has = true
 			continue
 		}
 		v, ok := rec.get(attr)
@@ -111,6 +113,9 @@ func aggregateEvent(records []eventRecord, flt Filter, agg Acc, attr Attr) (int6
 		}
 		switch agg {
 		case AccSum:
+			if (v > 0 && sum > math.MaxInt64-v) || (v < 0 && sum < math.MinInt64-v) {
+				return aggregateEventSumBig(records, flt, attr)
+			}
 			sum += v
 			cnt++
 		case AccAvg:
@@ -138,8 +143,6 @@ func aggregateEvent(records []eventRecord, flt Filter, agg Acc, attr Attr) (int6
 		has = true
 	}
 	switch agg {
-	case AccCount:
-		return cnt, has
 	case AccAvg:
 		if cnt == 0 {
 			return 0, false
@@ -149,6 +152,35 @@ func aggregateEvent(records []eventRecord, flt Filter, agg Acc, attr Attr) (int6
 		return sum, has
 	}
 	return best, has
+}
+
+// aggregateEventSumBig 只在 int64 求和溢出时调用；
+// 精确求和后饱和到 int64 端点，避免静默回绕。
+func aggregateEventSumBig(records []eventRecord, flt Filter, attr Attr) (int64, bool) {
+	var sum, value big.Int
+	has := false
+	for _, rec := range records {
+		if !flt.Match(rec.get) {
+			continue
+		}
+		v, ok := rec.get(attr)
+		if !ok {
+			continue
+		}
+		value.SetInt64(v)
+		sum.Add(&sum, &value)
+		has = true
+	}
+	if !has {
+		return 0, false
+	}
+	if !sum.IsInt64() {
+		if sum.Sign() > 0 {
+			return math.MaxInt64, true
+		}
+		return math.MinInt64, true
+	}
+	return sum.Int64(), true
 }
 
 // aggregateEventAvgBig 只在 int64 求和溢出时调用；Quo 保持向零取整。

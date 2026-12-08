@@ -12,8 +12,8 @@ type benchItem struct {
 	tid     int64
 }
 
-// benchState 是数据层实现：q.Index 有精确候选时只遍历对应桶；
-// fullScan 打开后忽略 Index，用于与不支持索引的接入方式做同口径对比。
+// benchState 是数据层实现：q.ExactValue 有精确候选时只遍历对应桶；
+// fullScan 打开后忽略精确候选索引，用于与不支持索引的接入方式做同口径对比。
 type benchState struct {
 	items    []*benchItem
 	byTid    map[int64][]*benchItem
@@ -50,8 +50,8 @@ func (s *benchState) get(it *benchItem, a Attr) (int64, bool) {
 func (s *benchState) Eval(q Query) (int64, bool) {
 	list := s.items
 	if !s.fullScan {
-		if vals := q.Index[attrTid]; len(vals) == 1 {
-			if bucket, ok := s.byTid[vals[0]]; ok {
+		if tid, ok := q.ExactValue(attrTid); ok {
+			if bucket, ok := s.byTid[tid]; ok {
 				list = bucket
 			} else {
 				list = nil
@@ -267,6 +267,35 @@ func BenchmarkDistinctExpr_1000Regs_50Trigger_1Hit(b *testing.B) {
 	unrelated.Mark(ExactKey(domainItem, attrTid, 999999))
 	related := NewChangeSet()
 	related.Mark(ExactKey(domainItem, attrTid, 0))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := 0; j < 49; j++ {
+			m.Trigger(unrelated)
+		}
+		state.items[0].count++
+		m.Trigger(related)
+	}
+}
+
+// 1000 个不同表达式使用 StateRecord 带上下文同时上报 tid 与 count：
+// 聚合属性通配不会击穿其他精确过滤计划。
+func BenchmarkDistinctExpr_1000Regs_StateRecord(b *testing.B) {
+	m, state, plans := newBenchManager(b, 1000)
+	for i := 0; i < 1000; i++ {
+		e := benchExpr(b, int64(i))
+		if err := plans.Add(e); err != nil {
+			b.Fatal(err)
+		}
+		if err := m.Register(uint64(i+1), e, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	unrelated := NewChangeSet()
+	unrelated.StateRecord(domainItem, AttrValue{Attr: attrTid, Value: 999999}, AttrValue{Attr: attrCount, Value: 1})
+	related := NewChangeSet()
+	related.StateRecord(domainItem, AttrValue{Attr: attrTid, Value: 0}, AttrValue{Attr: attrCount, Value: 2})
 
 	b.ReportAllocs()
 	b.ResetTimer()

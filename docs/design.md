@@ -15,12 +15,13 @@
 
 | 对象 | 当前职责 |
 | --- | --- |
-| `Expr` | `Parse` 产出的不可变表达式，同时保存语法树、签名和编译好的 `program`，可跨 `Manager` 复用。 |
-| `Plans` | 配置加载期建立“表达式签名 → 编译产物”的只读计划表，供多个 `Manager` 共享；同一份计划表只接受同一套 `ParseConfig`。 |
-| `Manager[InstanceKey]` | 服务一个 owner，保存注册实例、计划本地绑定、共享状态槽、依赖索引和命令队列；不是并发安全类型。 |
-| `StateSource` | 由业务实现，按 `Query` 读取玩家常驻状态；事件记录不经过该接口。 |
-| `Counter[InstanceKey]` | 由业务实现，按实例键和外部叶编号保存事件累计状态，可使用内存、Redis 或数据库。 |
-| `ChangeSet` | 描述一次业务变化，可携带一批状态依赖 Key，并可同时携带一个事件及其记录。 |
+| `Schema` | `NewSchema` 预校验并深拷贝后的不可变解析配置，可并发安全地反复 `Parse`，避免重复校验与外部修改 map 污染。 |
+| `Expr` | `Parse` / `Schema.Parse` 产出的不可变表达式，同时保存原始文本（`String()`）、语法树、规范化签名和编译好的 `program`，可跨 `Manager` 复用。 |
+| `Plans` | 配置加载期建立“表达式签名 → 编译产物”的只读计划表，供多个 `Manager` 共享；同一份计划表只接受语义一致的 `ParseConfig`。 |
+| `Manager[InstanceKey]` | 服务一个 owner，保存注册实例、计划本地绑定、共享状态槽、双层依赖索引和命令队列；支持 `Has`/`Eval` 只读快照与 `Compact()` 空闲回收；不是并发安全类型。 |
+| `StateSource` | 由业务实现，按 `Query` 读取玩家常驻状态（可通过只读方法 `Query.ExactValue` / `Query.ForEachIndex` / `Query.IndexLen` / `Query.IndexValues` 做分桶查找，内部索引私有不可变）；事件记录不经过该接口。 |
+| `Counter[InstanceKey]` | 由业务实现（或直接使用内置并发安全 `MemoryCounter` / `AccState` 折叠逻辑），按实例键和外部叶编号保存事件累计状态。 |
+| `ChangeSet` | 描述一次业务变化，支持无上下文状态上报（`State`/`Mark`）、带实体上下文状态上报（`StateRecord`），以及事件记录追加（`EventValue`/`EventFields`）。 |
 | `Result` | 保存一次表达式求值的匹配结果、轮次和各外部叶进度。 |
 
 `InstanceKey` 是 `Manager` 与 `Counter` 共享的 `comparable` 类型参数，由业务在创建管理器时确定，不是独立的键包装类型。整数、字符串和可比较结构体都可以直接作为键；结构体可以自然携带 owner 与条件实例编号。公开构造与存储契约为：
@@ -51,12 +52,12 @@ func NewManager[InstanceKey comparable](
 
 ### 一次 Trigger 的处理流程
 
-1. 轮次加一，先遍历本次全部依赖 Key。普通状态依赖将查询槽标脏并唤醒计划；事件依赖唤醒计划；`own` 的 `dirtyOnly` 依赖只标脏，不唤醒计划。
+1. 轮次加一，先遍历本次全部依赖 Key。普通状态依赖将查询槽标脏并唤醒计划；事件依赖唤醒计划；`own` 的 `dirtyOnly` 依赖只标脏，不唤醒计划。拥有纯 AND 精确等值过滤的状态叶，其聚合属性与非等值过滤的通配依赖按“守卫精确过滤属性”分桶归入 `scopedWild`：使用 `State`/`Mark` 上报时会扫描全部分桶保证不漏触发；使用 `StateRecord` 携带实体上下文上报时，若记录已提供对应守卫属性则 `O(1)` 跳过整桶（并对精确命中执行多属性联合剪枝），若漏传则自动回退扫描对应分桶，既避免击穿精确索引又绝不静默漏触发。
 2. 对候选计划先做活跃实例、事件 id 和事件过滤元数据粗筛。若本轮已经命中普通状态依赖，混合计划仍需执行，不能被事件粗筛跳过。
-3. 对包含匹配事件的计划，按计划统一完成事件过滤和聚合，得到本轮各事件叶的增量；同计划多个实例共享这一步，不重复扫描事件记录。
+3. 对包含匹配事件的计划，按计划统一完成事件过滤和聚合，得到本轮各事件叶的增量；同计划多个实例共享这一步，不重复扫描事件记录。若该计划本轮既没有命中普通状态依赖、也未产生任何事件增量，则直接跳过实例求值与回调。
 4. 按注册顺序遍历活跃实例。更新每个事件叶之前，先绑定当前实例键和计划，再按实例检查 `own`；只有满足时才调用 `Counter.Update`。
-5. 更新后重新求值整个外层表达式并回调。即使实例没有 Handler，当前实现也仍执行求值并创建进度切片。
-6. Handler 内再次 `Register` 或 `Trigger` 会排队执行；排队触发深拷贝 `ChangeSet`。注销使用墓碑标记，在本轮遍历结束后统一清理，避免打乱当前实例遍历。
+5. 更新后重新求值整个外层表达式并回调。即使实例没有 Handler，也会重新求值；进度写入可复用的内部缓冲，不创建 `Result` 进度切片。
+6. Handler 内再次 `Register` 或 `Trigger` 会排队执行；排队触发深拷贝 `ChangeSet`。注销使用墓碑标记，在本轮遍历结束后统一清理并清空底层指针数组，避免打乱当前实例遍历及滞留 GC 引用。
 
 ### Trigger 时序图
 
@@ -70,12 +71,13 @@ sequenceDiagram
     participant Plan as plan
     participant Source as 共享状态槽 / StateSource
     participant Counter as Counter
-    participant Eval as evalPlan
+    participant Eval as evalPlan / evalNode
     participant Handler as Handler（可选）
 
     Note over Biz,Manager: ① 收集标脏
     Biz->>Manager: Trigger(cs)，round++
-    Manager->>Index: collect(keys)
+    Manager->>Index: collect(keys) / collectRecord(records)
+    Note over Index: StateRecord 对 scopedWild 与多属性精确索引做剪枝
     Index-->>Manager: depRef
     Manager->>Source: 普通状态 / own 依赖：标脏查询槽
     alt 本轮仅命中 own 的 dirtyOnly 依赖
@@ -89,32 +91,37 @@ sequenceDiagram
             Manager->>Plan: collectDelta(event, records)
             Plan->>Plan: 过滤 + 聚合
             Plan-->>Manager: pendingDelta
-            loop 活跃实例（按注册顺序）
-                Note over Manager,Counter: ④ 绑定实例、检查 own、更新 Counter
-                Manager->>Manager: 绑定当前 key / plan
-                Manager->>Source: own 读取共享状态槽
-                Source-->>Manager: value / has（dirty 时 Eval）
-                alt own 满足
-                    Manager->>Counter: Update(key, index, acc, delta)
-                else own 不满足
-                    Note over Manager,Counter: 跳过该事件叶的 Update，仍继续求值
-                end
-                Note over Manager,Handler: ⑤ 求值并可选回调
-                Manager->>Eval: evalPlan(p, ctx)
-                Note over Eval: 每次新建 Progress
-                Eval-->>Manager: match, progress
-                opt 提供 Handler
-                    Manager->>Handler: Handler(Result)
-                    opt Handler 返回 true
-                        Handler-->>Manager: cancel / Counter.Del
+            alt 无事件增量且未命中普通状态依赖
+                Note over Manager,Plan: 直接跳过该计划的实例求值与回调
+            else 存在事件增量或命中普通状态依赖
+                loop 活跃实例（按注册顺序）
+                    Note over Manager,Counter: ④ 绑定实例、检查 own、更新 Counter
+                    Manager->>Manager: 绑定当前 key / plan
+                    Manager->>Source: own 读取共享状态槽
+                    Source-->>Manager: value / has（dirty 时 Eval）
+                    alt own 满足
+                        Manager->>Counter: Update(key, index, acc, delta)
+                    else own 不满足
+                        Note over Manager,Counter: 跳过该事件叶的 Update，仍继续求值
+                    end
+                    Note over Manager,Handler: ⑤ 求值并可选回调
+                    alt 提供 Handler
+                        Manager->>Eval: evalPlan(p, ctx)（独立 Progress 切片）
+                        Eval-->>Manager: match, progress
+                        Manager->>Handler: Handler(Result)
+                        opt Handler 返回 true
+                            Handler-->>Manager: cancel / Counter.Del
+                        end
+                    else 未提供 Handler
+                        Manager->>Eval: evalNode(p, root, ctx, scratch)（复用缓冲，零分配）
                     end
                 end
             end
         end
     end
-    Note over Biz,Manager: ⑥ 重入清理
+    Note over Biz,Manager: ⑥ 重入、熔断与清理
     Note over Manager,Handler: Handler 内 Register / Trigger 排队；Trigger 深拷贝 ChangeSet
-    Manager->>Manager: 队列命令继续执行；最终 sweepDirty 清理墓碑
+    Manager->>Manager: 每步后检测队列超限熔断；全部完成后 sweepDirty 清理墓碑
     Manager-->>Biz: Trigger 返回
 ```
 
@@ -128,9 +135,13 @@ sequenceDiagram
 
 ### Result 与注册生命周期
 
-- 每次 `evalPlan` 都按外部叶数量创建新的 `Result.Progress` 切片。调用方可以直接保留结果，后续求值不会覆盖历史进度；有叶表达式因此不再以回调路径零分配为目标。
+- 每次 `evalPlan` 都按外部叶数量创建新的 `Result.Progress` 切片。调用方可以直接保留结果，后续求值不会覆盖历史进度；有叶表达式因此不再以回调路径零分配为目标。没有 Handler 时不需要对外保留进度，走复用缓冲的求值路径，不分配进度切片。
 - `Result.Clone` 保留深拷贝语义，可在需要显式独立副本时使用，但不再是保存回调结果的必需步骤。
-- Handler 返回 `true` 或主动 `Unregister` 都会注销实例并调用 `Counter.Del` 清理该实例计数；`Len` 包含仍在队列中的待注册实例。
+- Handler 返回 `true` 或主动 `Unregister` 都会注销实例并调用 `Counter.Del` 清理该实例计数；`Len` 与 `Has` 包含仍在队列中的待注册实例，`Eval(key)` 基于当前状态槽与计数器快照主动求值（不穿透强制刷新状态槽、不触发回调或修改计数，对队列中尚未激活的 `regPending` 实例返回 `Round == 0`）。
+- 空闲计划与共享状态槽默认保留以便同模板条件复用；长生命周期 `Manager` 在活动轮换后可调用 `Compact()` 回收无活跃实例的计划、依赖索引与无人引用的状态槽。
+- `Handler` 发生 `panic` 且被外层 `recover` 后，`Manager` 会自动清理残留命令队列、待处理计划与未激活注册，并恢复非 busy 状态。
+- 单次 `run()` 命令队列默认最多执行 4096 步（可通过 `SetMaxQueueSteps` 调整）；队列已满时 `Register` 直接返回 `ErrQueueOverflow`，`Trigger` 正常入队并在当前命令执行结束后检测队列长度超限立即熔断、清理残留队列与未激活注册，在退出 busy 状态后通过 `OnQueueOverflow(func(QueueOverflow[InstanceKey]))` 上报完整超限原因（不 `panic`），防止配表循环依赖造成死循环或 OOM。
+- `Parse` / `Schema.Parse` 对括号、取反、`own` 与过滤器的总递归嵌套深度限制为 64 层，防止异常配置引起栈溢出。
 
 # 逻辑运算
 支持与或非运算
@@ -146,7 +157,7 @@ sequenceDiagram
 
 ### 计数存储契约
 
-计数状态由业务通过 `Counter[InstanceKey]` 自行维护，`Update` 与 `Read` 必须使用相同的键和聚合语义：
+计数状态由业务通过 `Counter[InstanceKey]` 自行维护，接口为同步无错契约（推荐在玩家内存态维护计数并异步持久化到 Redis/数据库，避免热路径同步网络 I/O 失败造成误判）。`Update` 与 `Read` 必须使用相同的键和聚合语义：
 
 - `k` 的类型是业务实例化管理器时选定的 `InstanceKey comparable`，在一个 `Manager` 内必须唯一；`Register`、`Unregister` 与 Counter 的 `Update`、`Read`、`Del` 使用同一键类型。
 - `index` 是叶节点在条件表达式内的索引，从 0 开始按书写顺序递增，与结果进度中的叶节点编号一致；它不是事件序号、样本序号或全局计数槽位。
@@ -155,6 +166,7 @@ sequenceDiagram
 - 每次事件先由框架按 `filter` 筛选记录并聚合成一个值，再由 `Counter` 将该值折叠进历史状态；`Counter` 不读取事件的原始记录。
 - `count` 每次匹配事件计一次；`sum` 累加各次事件的和；`avg` 以每次事件聚合出的均值为一次观测，计算这些观测值的平均，而不是跨事件展开所有原始记录后重新求总体均值；其余聚合同样以每次事件聚合后的单值为观测。
 - 单事件 `avg` 先以 `int64` 求和；检测到溢出时使用精确整数重新聚合，除法保持向零取整，不允许静默回绕。
+- 单事件 `sum` 同样先以 `int64` 累加；检测到溢出时使用精确整数求和，结果饱和到 `int64` 端点（`MaxInt64`/`MinInt64`），不允许静默回绕。
 - 表达式中叶节点的增删或顺序调整会改变 `index`，业务需要同步重置或迁移对应实例的历史计数，不能沿用旧叶索引解释新表达式。
 - 多个 owner 共享同一个 Counter 时，键必须在共享存储范围内唯一。可以使用包含 owner 与条件编号的可比较结构体，避免不同 owner 的进度互相覆盖。
 
@@ -216,6 +228,7 @@ range       = integer "-" integer ;
 - 事件叶同时使用事件 id 和过滤属性做候选粗筛，候选条件是“事件 id 匹配 AND 事件属性可能满足过滤器”，不能按任一依赖命中处理。纯 `AND` 中的等值谓词使用精确值预筛，其余情况保守回退为实时检查；`own` 不建立会唤醒计划的条件依赖，其状态属性只建立用于共享缓存标脏的依赖，单纯 `own` 状态变化不触发回调。
 - `count()` 不接收属性，避免与“统计非空属性值”混淆。
 - 阈值支持 `=、!=、<、<=、>、>=` 和闭区间 `1-3`；多值只允许用于 `=、!=`。
+- 比较值不能直接写 `MinInt64` / `MaxInt64`（闭区间用它们表示无界端点）；可用相邻值等价表达，例如 `> 9223372036854775806` 等价于 `>= 9223372036854775807`。
 - `stateLeaf` 和 `eventLeaf` 不支持空集：`stateLeaf` 必须至少包含一个过滤谓词，`eventLeaf` 必须包含事件匹配条件；`Item()`、`Event()` 等空参数形式均非法。
 - 不接受多余的逗号、`&` 或省略参数占位。
 - `event_id` 必须显式指定且不能为 `0`，`0` 保留为非事件编号。
@@ -238,35 +251,16 @@ range       = integer "-" integer ;
 | 事件数据 | 本次发生的增量事实，例如本次获得 10 个道具 | 由框架执行事件过滤及 `sum/max/min/avg/first/value` 等聚合 |
 | 索引元数据 | 框架写入事件属性时同步生成的精确依赖点，同一属性可以包含多个值 | 事件候选粗筛，不承担聚合取值 |
 
-框架内部按记录保存事件属性，记录边界是过滤和聚合的基本单位：
-
-```go
-type dataValue struct {
-	attr  Attr
-	value int64
-}
-
-type eventRecord struct {
-	values []dataValue
-}
-
-type ChangeSet struct {
-	event   int64
-	keys    []ChangeKey
-	records []eventRecord
-}
-```
-
-这些类型不对外暴露。业务通过 `ChangeSet` 构建事件，每次 `EventValue` 传入一条完整记录：
+框架内部按记录保存事件属性，记录边界是过滤和聚合的基本单位。业务可通过 `EventValue(map[Attr]int64)` 或免 map 分配的 `EventFields(fields ...AttrValue)` 追加记录：
 
 ```go
 cs := condition.NewChangeSet()
 cs.Event(1001)
-cs.EventValue(map[condition.Attr]int64{
-	AttrItemClass:   1,
-	AttrItemQuality: 1,
-	AttrItemCount:   10,
-})
+cs.EventFields(
+	condition.AttrValue{Attr: AttrItemClass, Value: 1},
+	condition.AttrValue{Attr: AttrItemQuality, Value: 1},
+	condition.AttrValue{Attr: AttrItemCount, Value: 10},
+)
 cs.EventValue(map[condition.Attr]int64{
 	AttrItemClass: 2,
 	AttrItemCount: 5,
@@ -275,7 +269,7 @@ mgr.Trigger(cs)
 ```
 
 - `Event(id)` 开始一次事件；纯计次事件可以不添加记录。
-- `EventValue` 按调用顺序追加记录，将 map 复制为内部 `values`，并为每个属性自动生成精确索引元数据。复制后业务可以立即修改或复用原 map。
+- `EventValue` / `EventFields` 按调用顺序追加记录，并为每个属性自动生成精确索引元数据；`EventFields` 无需构造临时 map，适合热路径使用。复制后业务可以立即修改或复用原 map/切片。
 - 属性 `0` 由框架保留，传入时视为调用错误，`EventValue` 返回 `ErrReservedAttr`（框架统一用 error 表达接入错误，不 panic）；map 的键保证同一记录内属性不重复。空 map 表示无属性记录，不能命中需要属性的过滤器。
 - 其余接入错误同样返回 error：`Event(0)` 返回 `ErrEventIDZero`，一个 ChangeSet 设置多个事件返回 `ErrEventDuplicated`，未设置事件就追加记录返回 `ErrEventMissing`；出错时不改动 ChangeSet。
 - 事件过滤逐条记录执行完整 `Filter.Match`，不能跨记录组合属性。过滤时线性扫描少量属性，不为每条记录建立临时 map；事件数据只构建一次，由所有命中计划共享。
@@ -308,7 +302,7 @@ cs.EventValue(map[condition.Attr]int64{
 
 `own` 表示条件触发需要的前置状态表达式，不满足时不计数。`own` 只接受 `stateExpr`，与普通状态叶按查询共享本轮状态缓存，只在事件过滤成功后、Counter 更新前按实例检查；其状态依赖只负责标脏，不主动唤醒计划。
 
-实现验证必须覆盖多记录边界、自动索引、各类聚合、纯计次、事件均值及溢出、排队后的对象复用、错误调用、`own` 共享缓存与只标脏、多计划上下文绑定、Progress 生命周期和 Clone，并保留叶索引、严格语法及触发基准。基准同时记录 `ns/op`、`B/op` 和 `allocs/op`；有叶表达式每次求值独立分配 Progress 是预期行为。
+实现验证必须覆盖多记录边界、自动索引、各类聚合、纯计次、事件均值/求和及溢出、排队后的对象复用、错误调用、`own` 共享缓存与只标脏、多计划上下文绑定、Progress 生命周期和 Clone，并保留叶索引、严格语法及触发基准。基准同时记录 `ns/op`、`B/op` 和 `allocs/op`；有回调的求值每次独立分配 Progress 是预期行为，无回调时复用内部缓冲、不分配。
 
 1. Event(event_id=1001) >= 3 —— 事件 1001 累计 3 次。
 2. Event(event_id=1002 & battle_class=10) >= 3 —— 累计 3 次“战斗类别 10”的事件 1002。

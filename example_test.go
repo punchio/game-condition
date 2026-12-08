@@ -6,7 +6,8 @@ import (
 	"github.com/punchio/game-condition"
 )
 
-// exampleCounter is a minimal AccCount-only example, not production storage.
+// exampleCounter 是仅支持 AccCount 的最简示例计数器，请勿直接用于生产；
+// 生产环境可使用内置的 condition.NewMemoryCounter 或自定义存储实现。
 type exampleCounter[InstanceKey comparable] struct {
 	values map[InstanceKey]map[uint16]int64
 }
@@ -39,7 +40,7 @@ func (c *exampleCounter[InstanceKey]) Del(k InstanceKey) {
 	delete(c.values, k)
 }
 
-// exampleState evaluates one in-memory record for AccSum queries.
+// exampleState 在内存中对单条记录执行 AccSum 状态查询。
 type exampleState struct {
 	values map[condition.Attr]int64
 }

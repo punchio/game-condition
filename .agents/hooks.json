@@ -1,0 +1,27 @@
+{
+  "go-auto-format": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "go run ./scripts/post_edit_gofmt.go",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  },
+  "go-stop-gate": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "go run ./scripts/stop_check.go",
+        "timeout": 30
+      }
+    ]
+  }
+}

@@ -64,7 +64,8 @@ func joinInts(values []int64) string {
 }
 
 // parseCmp 把配置层算子归一化为运行期算子与比较值。
-// 入参 values 不得为 MinInt64 / MaxInt64，这两个值保留给无界端点。
+// 入参 values 不得为 MinInt64 / MaxInt64：闭区间用这两个值表示无界端点。
+// 需要判断极值时请用等价的相邻值写法，例如 > MaxInt64-1 等价于 >= MaxInt64。
 func parseCmp(op string, values ...int64) (cmpOp, []int64, error) {
 	for i, v := range values {
 		if v == math.MinInt64 || v == math.MaxInt64 {
@@ -88,9 +89,10 @@ func parseCmp(op string, values ...int64) (cmpOp, []int64, error) {
 		if len(values) != 2 {
 			return 0, nil, fmt.Errorf("区间需要两个端点，得到 %d 个", len(values))
 		}
-		out := []int64{values[0], values[1]}
-		slices.Sort(out)
-		return cmpInRange, out, nil
+		if values[0] > values[1] {
+			return 0, nil, fmt.Errorf("区间起点 %d 大于终点 %d", values[0], values[1])
+		}
+		return cmpInRange, []int64{values[0], values[1]}, nil
 	case "<", "<=", ">", ">=":
 		if len(values) != 1 {
 			return 0, nil, fmt.Errorf("算子 %q 只能有一个值，得到 %d 个", op, len(values))

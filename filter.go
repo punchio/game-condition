@@ -1,6 +1,8 @@
 package condition
 
 import (
+	"cmp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -121,22 +123,36 @@ func writeFilterText(b *strings.Builder, n filterExpr) {
 		b.WriteString(cmpText(v.cmp, v.values))
 	case *andExpr:
 		b.WriteString("(A")
-		for _, kid := range v.kids {
-			writeFilterText(b, kid)
-			b.WriteByte('&')
-		}
+		writeFilterKids(b, v.kids, '&')
 		b.WriteByte(')')
 	case *orExpr:
 		b.WriteString("(O")
-		for _, kid := range v.kids {
-			writeFilterText(b, kid)
-			b.WriteByte('|')
-		}
+		writeFilterKids(b, v.kids, '|')
 		b.WriteByte(')')
 	case *notExpr:
 		b.WriteString("(N")
 		writeFilterText(b, v.kid)
 		b.WriteByte(')')
+	}
+}
+
+// writeFilterKids 展平同算子的嵌套层，使 (a&b)&c、a&(b&c) 与 a&b&c 得到同一文本。
+func writeFilterKids(b *strings.Builder, kids []filterExpr, sep byte) {
+	for _, kid := range kids {
+		switch k := kid.(type) {
+		case *andExpr:
+			if sep == '&' {
+				writeFilterKids(b, k.kids, sep)
+				continue
+			}
+		case *orExpr:
+			if sep == '|' {
+				writeFilterKids(b, k.kids, sep)
+				continue
+			}
+		}
+		writeFilterText(b, kid)
+		b.WriteByte(sep)
 	}
 }
 
@@ -172,21 +188,39 @@ func (f Filter) keys() []ChangeKey {
 	return out
 }
 
-// exactIndex 返回纯 AND 等值谓词推导出的精确候选：属性 → 候选值。
-// 含 OR/NOT 或非等值时返回空（业务退回全量遍历），不会漏选。
-func (f Filter) exactIndex() map[Attr][]int64 {
+// exactIndex 返回按属性编号升序排列的精确候选切片（每个属性的值去重排序）。
+// 只有纯 AND 中的等值谓词进入索引；含 OR/NOT 时没有精确候选（返回 nil），
+// 非等值属性被跳过，其余等值属性仍可收窄。无论是否收窄都不会漏选。
+func (f Filter) exactIndex() []indexEntry {
 	keys := f.keys()
-	var idx map[Attr][]int64
+	var entries []indexEntry
 	for _, k := range keys {
 		if k.wildcard {
 			continue
 		}
-		if idx == nil {
-			idx = make(map[Attr][]int64, 2)
+		found := -1
+		for i := range entries {
+			if entries[i].attr == k.attr {
+				found = i
+				break
+			}
 		}
-		idx[k.attr] = append(idx[k.attr], k.id)
+		if found < 0 {
+			entries = append(entries, indexEntry{attr: k.attr, values: []int64{k.id}})
+		} else {
+			entries[found].values = append(entries[found].values, k.id)
+		}
 	}
-	return idx
+	if len(entries) == 0 {
+		return nil
+	}
+	for i := range entries {
+		entries[i].values = sortedUnique(entries[i].values)
+	}
+	slices.SortFunc(entries, func(a, b indexEntry) int {
+		return cmp.Compare(a.attr, b.attr)
+	})
+	return entries
 }
 
 func collectPreds(n filterExpr, out *[]*predExpr) bool {

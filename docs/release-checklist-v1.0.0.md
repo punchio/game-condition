@@ -1,32 +1,33 @@
-# `v1.0.0` release checklist
+# `v1.0.0` 发布检查清单
 
-This checklist prepares the first tagged release of `github.com/punchio/game-condition`. It does not represent a completed release.
+本清单用于准备 `github.com/punchio/game-condition` 的首个正式标签发布，不代表发布已经完成。
 
-## Release identity
+## 发布信息
 
-| Field | Value |
+| 字段 | 值 |
 | --- | --- |
-| Tag | `v1.0.0` |
-| Target branch | `main` |
-| GitHub Release title | `game-condition v1.0.0: Generic Instance Keys` |
-| Release notes | `docs/release-notes-v1.0.0.md` |
-| GitHub Release type | Latest; not a pre-release |
+| 标签 | `v1.0.0` |
+| 目标分支 | `main` |
+| GitHub Release 标题 | `game-condition v1.0.0：泛型实例键与生产级运行期增强` |
+| 发布说明 | `docs/release-notes-v1.0.0.md` |
+| GitHub Release 类型 | Latest（非预发布版本） |
 
-The generic key API breaks source compatibility with earlier untagged revisions. Because `v1.0.0` is the first tag, no prior tagged Go module major version needs a compatibility release.
+泛型实例键 API 相对早期未打标签的提交属于源码级破坏性变更。由于 `v1.0.0` 是首个正式标签，无需为旧主版本提供兼容过渡发布。
 
-## 1. Completed local preparation
+## 1. 已完成的本地准备
 
-- [x] `Counter`, `Manager`, and `NewManager` support `InstanceKey comparable`.
-- [x] String and comparable-struct keys are tested through update, read, callback, unregister, and delete paths.
-- [x] Existing tests and benchmarks use `uint64` keys.
-- [x] Public examples, package documentation, design documentation, and the migration guide are updated.
-- [x] Local tests, examples, `go vet`, formatting checks, and `git diff --check` pass.
-- [x] All benchmarks complete a one-iteration smoke run; this is not a performance comparison.
-- [x] Local race testing status is documented: it was not run because gcc is unavailable on the Windows development machine.
+- [x] `Counter`、`Manager` 与 `NewManager` 已支持 `InstanceKey comparable`。
+- [x] `Query` 精确索引已改为私有不可变只读访问器（`HasIndex` / `ExactValue` / `IndexLen` / `ForEachIndex` / `IndexValues`），`Schema`、`AccState` / `MemoryCounter`、`StateRecord`、`Eval` / `Has`、队列超限熔断与倒序区间校验均已实现并补齐单测。
+- [x] 已通过单元测试与 Fuzz 测试覆盖字符串键与可比较结构体键、反序列化脏数据防御、溢出保护及核心不变量。
+- [x] 现有测试与基准测试已统一使用 `uint64` 键，非回调热路径保持 `0 allocs/op`。
+- [x] 公开示例、包级文档、设计文档、迁移指南与发版说明已同步更新。
+- [x] 本地单元测试、示例测试、`go vet`、格式检查与 `git diff --check` 均已通过。
+- [x] 全部基准测试已完成单次迭代冒烟验证（不作为性能对比结论）。
+- [x] 已明确记录本地竞态检测状态：Windows 本地环境缺少 gcc，未在本地运行 `-race`。
 
-## 2. Review and rerun local checks
+## 2. 复核差异并重跑本地门禁
 
-Review the complete diff, including untracked files, before staging:
+暂存前复核完整变更（包含未跟踪文件）：
 
 ```bash
 git status --short
@@ -34,12 +35,12 @@ git diff
 git diff --check
 ```
 
-Run the final local gates:
+执行最终本地门禁检查：
 
 ```bash
 files="$(gofmt -l .)"
 if [ -n "$files" ]; then
-  printf 'Unformatted files:\n%s\n' "$files"
+  printf '未格式化文件:\n%s\n' "$files"
   exit 1
 fi
 
@@ -49,24 +50,14 @@ go test -run '^Example' -count=1 -v .
 go test -run '^$' -bench . -benchtime 1x -count=1 .
 ```
 
-- [ ] The diff contains only the intended generic-key implementation, tests, examples, and documentation.
-- [ ] No internal design or implementation-plan files are included.
-- [ ] Formatting, tests, examples, vet, benchmark smoke tests, and whitespace checks pass.
-- [ ] Release notes and this checklist are included in the files to be published.
+- [ ] 变更仅包含预期的实现、测试、示例与文档文件。
+- [ ] 不包含内部草稿或临时规划文件。
+- [ ] 格式检查、单元测试、示例测试、`go vet`、基准冒烟与空白符检查全部通过。
+- [ ] 发布说明与本检查清单均已纳入待发布文件。
 
-## 3. Commit and push `main`
+## 3. 提交并推送 `main`
 
-Stage the reviewed files explicitly:
-
-```bash
-git add README.md contract.go manager.go program.go reader.go doc.go \
-  condition_test.go harness_test.go generic_key_test.go \
-  bench_test.go event_bench_test.go example_test.go \
-  docs/design.md docs/migration-generic-instance-key.md \
-  docs/release-notes-v1.0.0.md docs/release-checklist-v1.0.0.md
-```
-
-Confirm the staged diff, then commit and push:
+显式暂存复核后的文件，确认无误后提交并推送：
 
 ```bash
 git diff --cached --check
@@ -75,23 +66,23 @@ git commit -m "feat: support generic instance keys"
 git push origin main
 ```
 
-- [ ] The commit contains the complete generic-key change and release materials.
-- [ ] `main` is pushed without force.
-- [ ] `git status --short --branch` shows a clean worktree aligned with `origin/main`.
+- [ ] 提交包含完整变更与发布材料。
+- [ ] 未使用强制推送更新 `main`。
+- [ ] `git status --short --branch` 显示工作区干净且与 `origin/main` 同步。
 
-## 4. Require green CI before tagging
+## 4. 确认 CI 全绿后再打标签
 
-Open the [CI workflow](https://github.com/punchio/game-condition/actions/workflows/ci.yml) for the pushed `main` commit.
+打开推送提交对应的 [CI 工作流](https://github.com/punchio/game-condition/actions/workflows/ci.yml)：
 
-- [ ] The Go 1.22.x job passes formatting, `go vet ./...`, and `go test -race -count=1 ./...`.
-- [ ] The Go stable job passes formatting, `go vet ./...`, and `go test -race -count=1 ./...`.
-- [ ] The successful CI run belongs to the exact commit to be tagged.
+- [ ] Go 1.22.x 任务通过格式检查、`go vet ./...` 与 `go test -race -count=1 ./...`。
+- [ ] Go stable 任务通过格式检查、`go vet ./...` 与 `go test -race -count=1 ./...`。
+- [ ] 通过的 CI 运行确属即将打标签的精确提交。
 
-Do not tag if either job fails or if the run belongs to an earlier commit.
+任一任务失败或对应的不是目标提交时，严禁打标签。
 
-## 5. Create and push the tag
+## 5. 创建并推送标签
 
-Confirm that the tag does not already exist, then tag the verified `main` commit:
+确认远程尚无同名标签后，对已通过 CI 的 `main` 提交打附注标签并推送：
 
 ```bash
 git switch main
@@ -101,40 +92,40 @@ git tag -a v1.0.0 -m "game-condition v1.0.0"
 git push origin v1.0.0
 ```
 
-`git ls-remote --tags origin v1.0.0` must produce no output before `git tag` is run.
+执行 `git tag` 前，`git ls-remote --tags origin v1.0.0` 必须无输出。
 
-- [ ] The annotated `v1.0.0` tag points to the CI-verified commit.
-- [ ] The tag is pushed without force.
+- [ ] 附注标签 `v1.0.0` 指向已通过 CI 的提交。
+- [ ] 未使用强制推送发布标签。
 
-## 6. Publish the GitHub Release
+## 6. 发布 GitHub Release
 
-Open [Create a new release](https://github.com/punchio/game-condition/releases/new) and use:
+打开 [创建新 Release](https://github.com/punchio/game-condition/releases/new) 并填写：
 
-- **Choose a tag:** `v1.0.0`
-- **Target:** `main`
-- **Release title:** `game-condition v1.0.0: Generic Instance Keys`
-- **Description:** copy the sections from `## Highlights` through `## Validation` in `docs/release-notes-v1.0.0.md`
-- **Set as the latest release:** enabled
-- **Pre-release:** disabled
+- **标签：** `v1.0.0`
+- **目标分支：** `main`
+- **标题：** `game-condition v1.0.0：泛型实例键与生产级运行期增强`
+- **正文：** 复制 `docs/release-notes-v1.0.0.md` 中从 `## 核心亮点` 到 `## 验证情况` 的内容
+- **设为最新 Release：** 勾选
+- **预发布版本：** 不勾选
 
-- [ ] The description includes the breaking-change notice and migration-guide link.
-- [ ] The description does not claim that local race testing passed.
-- [ ] The release is published against `v1.0.0`, not an untagged commit.
+- [ ] 正文包含破坏性变更说明与迁移指南链接。
+- [ ] 正文未虚称本地已通过 `-race` 检测。
+- [ ] 发布目标为 `v1.0.0` 标签而非未打标签的提交。
 
-## 7. Verify the published release
+## 7. 验证已发布的版本
 
-Open the expected URLs after publishing:
+发布后检查以下地址：
 
-- Release: <https://github.com/punchio/game-condition/releases/tag/v1.0.0>
-- Go reference: <https://pkg.go.dev/github.com/punchio/game-condition>
+- Release 页面：<https://github.com/punchio/game-condition/releases/tag/v1.0.0>
+- Go 文档页面：<https://pkg.go.dev/github.com/punchio/game-condition>
 
-Verify that the module proxy can resolve the release:
+验证 Go 模块代理能够正常解析该版本：
 
 ```bash
 go list -m github.com/punchio/game-condition@v1.0.0
 ```
 
-- [ ] The GitHub Release is visible and marked Latest.
-- [ ] The tag and release point to the intended commit.
-- [ ] The migration-guide link works from the published release.
-- [ ] The module version resolves successfully; allow time for proxy and documentation indexing if necessary.
+- [ ] GitHub Release 可见且标记为 Latest。
+- [ ] 标签与 Release 均指向预期提交。
+- [ ] Release 中的迁移指南链接可正常访问。
+- [ ] 模块版本可正常解析（必要时等待代理与文档索引刷新）。
